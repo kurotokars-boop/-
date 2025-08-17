@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LLM辞書付きしりとりゲーム</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;700&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f0f4f8;
+        }
+        .spinner {
+            border: 4px solid rgba(255, 255, 255, 0.3);
+            border-top-color: #fff;
+            border-radius: 50%;
+            width: 1.5rem;
+            height: 1.5rem;
+            animation: spin 1s linear infinite;
+        }
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+    </style>
+</head>
+<body class="bg-gray-100 min-h-screen flex items-center justify-center p-4">
+    <div class="bg-white rounded-xl shadow-2xl p-8 max-w-lg w-full flex flex-col items-center space-y-6">
+        <h1 class="text-3xl font-bold text-gray-800">複数人しりとり</h1>
+        
+        <!-- ゲーム作成ボタン -->
+        <button id="createGameBtn" class="bg-purple-600 text-white font-bold py-3 px-6 rounded-lg shadow-lg hover:bg-purple-700 transition-all duration-200 transform hover:scale-105">
+            新しいゲームを作成
+        </button>
+
+        <!-- ユーザーIDとゲームIDの表示 -->
+        <div class="w-full text-sm text-center text-gray-500">
+            <p id="userIdDisplay">あなたのID: <span class="font-mono text-gray-700">ロード中...</span></p>
+            <p id="gameIdDisplay">ゲームID: <span class="font-mono text-gray-700">ロード中...</span></p>
+        </div>
+
+        <!-- ゲームの状態表示 -->
+        <div class="w-full text-center p-4 rounded-lg bg-indigo-50 border border-indigo-200">
+            <p id="message" class="text-indigo-700 font-semibold text-lg">ゲームを読み込み中...</p>
+        </div>
+
+        <!-- しりとり履歴 -->
+        <div class="w-full bg-gray-50 rounded-lg p-4 h-48 overflow-y-auto border border-gray-200">
+            <ul id="history" class="list-none space-y-2">
+                <!-- 履歴がここに追加されます -->
+            </ul>
+        </div>
+
+        <!-- ユーザー入力 -->
+        <div class="w-full flex space-x-2">
+            <input type="text" id="userInput" class="flex-grow p-3 rounded-lg border-2 border-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-all duration-200" placeholder="言葉を入力してください..." disabled>
+            <button id="submitBtn" class="bg-indigo-600 text-white font-bold py-3 px-6 rounded-lg shadow-lg hover:bg-indigo-700 transition-all duration-200 transform hover:scale-105 flex items-center justify-center" disabled>
+                <span id="buttonText">送信</span>
+                <div id="loadingSpinner" class="spinner hidden ml-2"></div>
+            </button>
+        </div>
+    </div>
+
+    <!-- モーダルウィンドウ (確認用) -->
+    <div id="modal" class="fixed inset-0 bg-gray-600 bg-opacity-50 hidden items-center justify-center p-4">
+        <div class="bg-white rounded-lg shadow-xl p-6 w-full max-w-sm">
+            <p id="modal-message" class="text-center text-gray-800 font-medium mb-4">メッセージ</p>
+            <div class="flex justify-center">
+                <button id="modal-ok-btn" class="bg-indigo-600 text-white font-bold py-2 px-4 rounded-lg hover:bg-indigo-700">OK</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Firebaseのインポート -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, setDoc, onSnapshot, updateDoc, arrayUnion } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // DOM要素の取得
+        const userInput = document.getElementById('userInput');
+        const submitBtn = document.getElementById('submitBtn');
+        const createGameBtn = document.getElementById('createGameBtn');
+        const buttonText = document.getElementById('buttonText');
+        const loadingSpinner = document.getElementById('loadingSpinner');
+        const messageDisplay = document.getElementById('message');
+        const historyList = document.getElementById('history');
+        const userIdDisplay = document.getElementById('userIdDisplay').querySelector('span');
+        const gameIdDisplay = document.getElementById('gameIdDisplay').querySelector('span');
+        const modal = document.getElementById('modal');
+        const modalMessage = document.getElementById('modal-message');
+        const modalOkBtn = document.getElementById('modal-ok-btn');
+
+        // グローバル変数
+        let auth, db, gameDocRef, userId, docId;
+
+        /**
+         * モーダルを表示する関数
+         * @param {string} message - 表示するメッセージ
+         */
+        function showModal(message) {
+            modalMessage.textContent = message;
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+        }
+
+        /**
+         * モーダルを閉じる関数
+         */
+        function hideModal() {
+            modal.classList.remove('flex');
+            modal.classList.add('hidden');
+        }
+
+        modalOkBtn.addEventListener('click', hideModal);
+
+        /**
+         * アプリを初期化してユーザーを認証する
+         */
+        async function initializeAppAndAuth() {
+            try {
+                // URLからゲームIDを取得
+                const urlParams = new URLSearchParams(window.location.search);
+                const urlGameId = urlParams.get('gameId');
+
+                if (urlGameId) {
+                    // URLにゲームIDがある場合、そのゲームに参加
+                    docId = urlGameId;
+                    gameIdDisplay.textContent = docId;
+                } else {
+                    // URLにゲームIDがない場合、新しいIDを生成してURLを更新
+                    docId = `shiritori-${crypto.randomUUID()}`;
+                    history.replaceState(null, '', `?gameId=${docId}`);
+                    gameIdDisplay.textContent = docId;
+                }
+
+                // Firebase設定の取得と初期化
+                const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+                const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+                const app = initializeApp(firebaseConfig);
+                auth = getAuth(app);
+                db = getFirestore(app);
+
+                // 認証トークンでサインイン、なければ匿名サインイン
+                const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                // 認証状態の変更を監視
+                onAuthStateChanged(auth, async (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        userIdDisplay.textContent = userId;
+                        await initializeGame();
+                    } else {
+                        // 認証されていない場合
+                        showModal('認証に失敗しました。ページを再読み込みしてください。');
+                        userInput.disabled = true;
+                        submitBtn.disabled = true;
+                    }
+                });
+            } catch (error) {
+                console.error("Initialization failed:", error);
+                showModal('アプリの初期化に失敗しました。');
+            }
+        }
+
+        /**
+         * 漢字の読みを取得する関数 (簡易版)
+         */
+        function getReading(word) {
+            return word.replace(/[ァ-ヶ]/g, s => String.fromCharCode(s.charCodeAt(0) - 0x60));
+        }
+
+        /**
+         * LLMを使って言葉の存在をチェックする
+         * @param {string} word - チェックする言葉
+         * @returns {Promise<{isValid: boolean, reason: string}>}
+         */
+        async function checkWordWithLLM(word) {
+            const prompt = `与えられた単語「${word}」が、一般的で有効な日本語の単語であるかどうかを判断してください。
+            以下のJSON形式で回答してください。
+            - "isValid": 単語が有効な場合はtrue、そうでない場合はfalse。
+            - "reason": 無効な場合はその理由（例：「存在しない言葉です。」、「固有名詞です。」、「スラングです。」）を、有効な場合は「有効な日本語の単語です。」という文字列を日本語で記述してください。`;
+
+            let chatHistory = [];
+            chatHistory.push({ role: "user", parts: [{ text: prompt }] });
+            const payload = {
+                contents: chatHistory,
+                generationConfig: {
+                    responseMimeType: "application/json",
+                    responseSchema: {
+                        type: "OBJECT",
+                        properties: {
+                            "isValid": { "type": "BOOLEAN" },
+                            "reason": { "type": "STRING" }
+                        },
+                        "propertyOrdering": ["isValid", "reason"]
+                    }
+                }
+            };
+
+            const apiKey = "";
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-05-20:generateContent?key=${apiKey}`;
+
+            for (let i = 0; i < 3; i++) {
+                try {
+                    const response = await fetch(apiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+                    const result = await response.json();
+                    
+                    if (result.candidates && result.candidates.length > 0 &&
+                        result.candidates[0].content && result.candidates[0].content.parts &&
+                        result.candidates[0].content.parts.length > 0) {
+                        const jsonString = result.candidates[0].content.parts[0].text;
+                        const parsedJson = JSON.parse(jsonString);
+                        return parsedJson;
+                    }
+                } catch (error) {
+                    console.error(`Attempt ${i + 1} failed:`, error);
+                    await new Promise(res => setTimeout(res, Math.pow(2, i) * 1000));
+                }
+            }
+            return { isValid: false, reason: 'AIによる単語の確認に失敗しました。' };
+        }
+
+        /**
+         * しりとりルールのチェック
+         */
+        async function checkShiritori(word, lastWord, usedWords) {
+            if (word.trim() === '') {
+                return { isValid: false, reason: '何か言葉を入力してください。' };
+            }
+            if (usedWords.includes(word)) {
+                return { isValid: false, reason: `「${word}」は既に使われました。` };
+            }
+
+            const llmResult = await checkWordWithLLM(word);
+            if (!llmResult.isValid) {
+                return { isValid: false, reason: llmResult.reason };
+            }
+
+            const lastChar = word.slice(-1);
+            if (lastChar === 'ん') {
+                return { isValid: false, reason: `「${word}」は「ん」で終わるので負けです！` };
+            }
+            const currentReading = getReading(word);
+            const lastReading = getReading(lastWord);
+            const lastCharOfLastWord = lastReading.slice(-1);
+            const firstCharOfCurrentWord = currentReading.slice(0, 1);
+            if (lastCharOfLastWord !== firstCharOfCurrentWord) {
+                return { isValid: false, reason: `前の言葉の最後の文字「${lastCharOfLastWord}」に続いていません。` };
+            }
+            return { isValid: true };
+        }
+
+        /**
+         * Firestoreに言葉を送信する
+         */
+        async function submitWord() {
+            try {
+                // UIを無効化してロード中表示
+                userInput.disabled = true;
+                submitBtn.disabled = true;
+                buttonText.textContent = '確認中...';
+                loadingSpinner.classList.remove('hidden');
+
+                const gameSnapshot = await getDoc(gameDocRef);
+                const gameData = gameSnapshot.data();
+
+                if (!gameData || !gameData.gameActive) {
+                    showModal('ゲームは終了しました。');
+                    return;
+                }
+
+                const word = userInput.value.trim();
+                const lastWord = gameData.lastWord;
+                const usedWords = gameData.words.map(w => w.word);
+
+                if (gameData.currentPlayerId !== userId) {
+                    showModal('今はあなたのターンではありません。');
+                    return;
+                }
+
+                const result = await checkShiritori(word, lastWord, usedWords);
+
+                if (result.isValid) {
+                    const newWords = [...gameData.words, { word: word, userId: userId, timestamp: new Date().toISOString() }];
+                    const newPlayerIndex = (gameData.players.findIndex(p => p.userId === userId) + 1) % gameData.players.length;
+                    const nextPlayerId = gameData.players[newPlayerIndex].userId;
+
+                    await updateDoc(gameDocRef, {
+                        lastWord: word,
+                        words: newWords,
+                        currentPlayerId: nextPlayerId,
+                        gameActive: !word.endsWith('ん')
+                    });
+                    userInput.value = '';
+                } else {
+                    showModal(result.reason);
+                }
+            } catch (error) {
+                console.error("Error submitting word:", error);
+                showModal('言葉の送信中にエラーが発生しました。');
+            } finally {
+                userInput.disabled = false;
+                submitBtn.disabled = false;
+                buttonText.textContent = '送信';
+                loadingSpinner.classList.add('hidden');
+            }
+        }
+
+        /**
+         * ゲームの初期化と状態の監視
+         */
+        async function initializeGame() {
+            try {
+                gameDocRef = doc(db, 'artifacts', 'shiritori', 'public', 'data', 'games', docId);
+
+                const docSnap = await getDoc(gameDocRef);
+                const isNewGame = !docSnap.exists();
+
+                if (isNewGame) {
+                    await setDoc(gameDocRef, {
+                        lastWord: 'しりとり',
+                        words: [{ word: 'しりとり', userId: 'SYSTEM', timestamp: new Date().toISOString() }],
+                        players: [{ userId: userId }],
+                        currentPlayerId: userId,
+                        gameActive: true
+                    });
+                } else {
+                    const gameData = docSnap.data();
+                    const players = gameData.players;
+                    if (!players.find(p => p.userId === userId)) {
+                        await updateDoc(gameDocRef, {
+                            players: arrayUnion({ userId: userId })
+                        });
+                    }
+                }
+                
+                onSnapshot(gameDocRef, (docSnapshot) => {
+                    const gameData = docSnapshot.data();
+                    if (!gameData) {
+                        messageDisplay.textContent = 'ゲームが見つかりません。';
+                        userInput.disabled = true;
+                        submitBtn.disabled = true;
+                        return;
+                    }
+
+                    const lastWord = gameData.lastWord;
+                    const words = gameData.words;
+                    const currentPlayerId = gameData.currentPlayerId;
+                    const gameActive = gameData.gameActive;
+
+                    historyList.innerHTML = '';
+                    words.forEach((item, index) => {
+                        const newListItem = document.createElement('li');
+                        const isSystem = item.userId === 'SYSTEM';
+                        const isMe = item.userId === userId;
+                        const userLabel = isSystem ? 'システム' : (isMe ? 'あなた' : '他のプレイヤー');
+                        
+                        newListItem.textContent = `${index}. ${item.word} (${userLabel})`;
+                        newListItem.className = 'text-gray-800';
+                        if (isSystem) newListItem.className += ' italic text-gray-600';
+                        historyList.appendChild(newListItem);
+                    });
+                    historyList.scrollTop = historyList.scrollHeight;
+
+                    if (gameActive) {
+                        if (currentPlayerId === userId) {
+                            messageDisplay.textContent = `あなたの番です。「${lastWord.slice(-1)}」から始めてください。`;
+                            userInput.disabled = false;
+                            submitBtn.disabled = false;
+                            userInput.focus();
+                        } else {
+                            messageDisplay.textContent = `他のプレイヤーの番です...「${lastWord.slice(-1)}」で終わっています。`;
+                            userInput.disabled = true;
+                            submitBtn.disabled = true;
+                        }
+                    } else {
+                        messageDisplay.textContent = 'ゲーム終了！「ん」で終わったで。';
+                        userInput.disabled = true;
+                        submitBtn.disabled = true;
+                        submitBtn.classList.remove('bg-indigo-600', 'hover:bg-indigo-700');
+                        submitBtn.classList.add('bg-gray-400', 'cursor-not-allowed');
+                    }
+                }, (error) => {
+                    console.error("Error listening to document:", error);
+                    showModal('ゲームデータの読み込み中にエラーが発生しました。');
+                });
+            } catch (error) {
+                console.error("Game initialization failed:", error);
+                showModal('ゲームの初期化に失敗しました。');
+            }
+        }
+
+        // イベントリスナー
+        submitBtn.addEventListener('click', submitWord);
+        userInput.addEventListener('keypress', (event) => {
+            if (event.key === 'Enter') {
+                submitWord();
+            }
+        });
+
+        createGameBtn.addEventListener('click', () => {
+            // 新しいゲームIDを生成してURLを更新
+            const newDocId = `shiritori-${crypto.randomUUID()}`;
+            window.location.href = `?gameId=${newDocId}`;
+        });
+
+        // ページロード時にアプリを初期化
+        window.onload = initializeAppAndAuth;
+
+    </script>
+</body>
+</html>
